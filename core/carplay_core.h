@@ -28,6 +28,7 @@ typedef struct {
   const wchar_t *data;                                 /* a folder that your app may write to, with a \ at its end. It has to be there already */
   const wchar_t *stick_logs;                           /* the logs are copied to a USB stick that has a folder of this name; 0: never */
   const wchar_t *shared_logs;                          /* the log also goes to \HDD3\homebrew\logs\<this name>\view.log, which other apps can read. Letters and digits; 0: never */
+  const wchar_t *base;                                 /* app root folder "...\<PackageID>\" with trailing \; optional */
 } core_app;
 void core_start(const core_app *app);                  /* app has to stay where it is */
 
@@ -102,12 +103,36 @@ enum {
   DIM_OFF, DIM_WAITS,                                  /* WAITS: for an iPhone */
   DIM_REPLUG,                                          /* the iPhone was connected before: unplug it and connect it again */
   DIM_ASKED, DIM_NONE,                                 /* NONE: this iPhone sends no map */
-  DIM_LIVE
+  DIM_LIVE,
+  DIM_RESTART                                          /* layout changed: restart Sensus if iPhone retained incompatible guidance area */
 };
 extern volatile int dim_state, dim_rate, dim_chip;
+extern volatile int dim_view, dim_full, dim_trim, dim_rows, dim_requested_rows, dim_guidance_y;
+extern volatile unsigned dim_geo;
+extern volatile int dim_checking, dim_check_res;
+extern volatile unsigned dim_lib_sum;
 extern volatile int carplay_route;                     /* who guides a route: 0 nobody, 1 the iPhone, 2 the car's own navigation. Only one can: the one that starts ends the other's */
 void dim_map(int rate);                                /* pictures a second, 30 or 60; 0: off. Remembered for the next starts. An IHU 3.0 asks for 15, whatever is given here */
 void dim_way(int chip);                                /* what decodes it. 0: the processor, so that the video chip is the middle screen's alone; 1: the video chip. Remembered too */
+void dim_view_set(int view);
+void dim_full_set(int full);
+void dim_trim_set(int trim);
+void dim_check(int on);
+
+/* ---- vehicle signals, idle DIM car-front range screen, day/night look, S90 art, USB photo ---- */
+extern volatile int gauge_on;
+extern volatile int look_state;
+extern volatile int own_picture;
+extern volatile int car_art;
+extern volatile int marks_cleared;
+extern char car_says[220];
+void gauge_set(int what);
+void gauge_beat(void);
+void car_beat(void);
+void car_normal(void);
+void look_set(int look);
+void car_art_set(int which);
+void core_clear_marks(void);
 
 /* ---- touches ---- */
 void carplay_press(void);                              /* a finger has come down on the picture in full view; where, the core finds out itself */

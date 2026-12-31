@@ -11,7 +11,7 @@ void operator delete(void *, unsigned int) noexcept {}
 
 extern "C" { wchar_t g_base[260], g_data[300]; }
 static wchar_t exe_name[64];                              /* CarPlayExample.exe -> CarPlayExample: also the name of the folder for the shared log */
-static const core_app app = { g_data, L"CarPlay-logs", exe_name };
+static const core_app app = { g_data, L"CarPlay-logs", exe_name, g_base };
 
 static QString qs(const wchar_t *s) { return QString::fromWCharArray((const ushort_t *)s, (int)ihu_wcslen(s)); }
 static void on_qt_message(QtMsgType type, const QMessageLogContext &, const QString &text) { LOG("[qt %d] %S", (int)type, (const wchar_t *)text.utf16()); }

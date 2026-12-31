@@ -121,6 +121,15 @@ public:
 
   QObject *root() { return reinterpret_cast<QObject *>(view->rootObject()); }
   void set(const char *name, int v) { if (root()) root()->setProperty(name, QVariant(v)); }
+  void set_ascii(const char *name, const char *s)
+  {
+    if (!root()) return;
+    u16 w[240];
+    int i = 0;
+    while (i < 239 && s[i]) w[i] = (u8)s[i], i++;
+    w[i] = 0;
+    root()->setProperty(name, QVariant(QString::fromWCharArray(w, i)));
+  }
   /* The HMI is about to change this app's place, or the user has begun to swipe to another pane: say "go
    * ahead" and stay on the screen, as Volvo's own apps do. onDid says how it ended. */
   void onWill()
@@ -173,6 +182,15 @@ public:
     else if (what == 4) dim_map(v);
     else if (what == 5) dim_way(v);
     else if (what == 6) carplay_fingers(v);
+    else if (what == 7) dim_view_set(v);
+    else if (what == 8) dim_full_set(v);
+    else if (what == 9) dim_check(v == 1 && last.layoutState == 4);
+    else if (what == 10) gauge_set(v);
+    else if (what == 11) car_normal();
+    else if (what == 12) look_set(v);
+    else if (what == 13) car_art_set(v);
+    else if (what == 14) core_clear_marks();
+    else if (what == 15) dim_trim_set(v);
   }
 
   /* the QML is there: show the window if the unit already gave the app its place */
@@ -257,10 +275,24 @@ private:
     if (!video_came) onPicture();                      /* only where its signal could not be connected */
     if (under != carplay_plane) { under = carplay_plane; set("under", under); }
     if (beats++ % 20) return;
-    if (carplay_link == LINK_OTHER) set("sum", (int)carplay_sum);
+    if (beats % 100 == 1) car_beat();
+    gauge_beat();
+    if (carplay_sum) set("sum", (int)carplay_sum);
     set("car", carplay_link); set("size", carplay_size); set("live", carplay_live);
     set("dim", dim_state); set("dimRate", dim_rate); set("dimChip", dim_chip); set("route", carplay_route); set("lent", carplay_lent);
     if (pinch != pinch_state) { pinch = pinch_state; set("pinch", pinch); }
+    set("dimView", dim_view); set("dimFull", dim_full); set("dimRows", dim_rows);
+    set("dimTrim", dim_trim);
+    set("dimGeo", (int)dim_geo); set("dimChecking", dim_checking); set("dimCheckRes", dim_check_res);
+    set("gaugeOn", gauge_on); set("look", look_state); set("ownPicture", own_picture);
+    set("carArt", car_art); set("marksCleared", marks_cleared);
+    if (car_says[0] && !same(car_says, car_told)) {
+      int k = 0;
+      for (; k < (int)sizeof car_told - 1 && car_says[k]; k++) car_told[k] = car_says[k];
+      car_told[k] = 0;
+      set_ascii("carSays", car_told);
+    }
+    if (dim_lib_sum) set("dimSum", (int)dim_lib_sum);
   }
 
   void watch()
@@ -294,6 +326,7 @@ private:
   int shown;                                           /* the size of the picture that is on the screen, 0: none */
   int under = 0;                                       /* carplay_plane, as the page has it */
   int pinch = 99;                                      /* pinch_state, as the page has it. 99: it has not been told yet */
+  char car_told[220] = { 0 };
   SystemUI_LayoutInfo last;
 };
 

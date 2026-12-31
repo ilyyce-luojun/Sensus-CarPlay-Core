@@ -12,10 +12,9 @@
  * the two addresses only when the unit starts; a change of picture is one bit in the layer's mode. While the car
  * has no map it hides the layer: then the output's order is written too, which says that the layer is there. No other register is written.
  *
- * All of this is an IHU 3.2's. display30.c has what a 3.0 needs.
- *
  * Nothing here runs before it is asked for. From Lysview 2.0 by Zephyre195, without its other pictures; how often it draws is map.c's map_gap(). */
 #include "internal.h"
+#include "map_output.h"
 
 volatile int display_state;                            /* DISPLAY_... */
 unsigned display_drawn, display_ms;                    /* for the log: how often it was drawn, and all the time that took */
@@ -56,7 +55,7 @@ static void unmap(u8 *va)
   u32 where[2] = { (u32)va, 0 };
   library(memory, 2, where, sizeof where, 0, 0, 0);
 }
-u8 *memory_map(u32 at, u32 bytes)                      /* for display30.c. Asked through Windows whether it can be read: memory that is not there is an answer then, not a crash */
+u8 *memory_map(u32 at, u32 bytes)
 {
   u32 one;
   DWORD got = 0;
@@ -70,7 +69,7 @@ void memory_unmap(u8 *va) { unmap(va); }
 static int in_ram(u32 at, u32 bytes) { return !(at & 15) && bytes && bytes <= MOST_BYTES && at >= RAM && at < RAM_END && bytes <= RAM_END - at; }
 
 /* ---- the display chip ---- */
-typedef struct { int out, n, w, h, kind, middle, shown, hidden; u32 at, also, start, stride, bytes, mode, format; } plane;
+typedef struct { int out, n, w, h, out_h, dest_y, kind, middle, shown, hidden; u32 at, also, start, stride, bytes, mode, format; } plane;
 static volatile u8 *du;
 #define REG(at) (*(volatile u32 *)(du + (at)))
 static const u32 OUT[3] = { 0, 0x30000, 0x40000 }, GROUP[3] = { 0, 0, 0x40000 }, ORDER[3] = { 0x11020, 0x11024, 0x51020 };
@@ -108,6 +107,8 @@ static int planes(plane *p, int tell)
       u32 r = GROUP[out] + (u32)q.n * 0x100;
       u32 sx = REG(r + 0x30), sy = REG(r + 0x34), deep;
       q.mode = REG(r); q.format = REG(r + 0x90); q.at = REG(r + 0x20) & ~15u; q.w = (int)REG(r + 0x10); q.h = (int)REG(r + 0x14);
+      q.out_h = h;
+      q.dest_y = (int)REG(r + 0x1C);
       deep = (q.format & 7) >= 1 && (q.format & 7) <= 3;
       q.stride = REG(r + 4) * (deep ? 4 : 2);          /* counted in dots */
       q.also = REG(r + 0x24) & ~15u;                   /* the second picture: the unit changes from one to the other without a new address */
@@ -133,6 +134,28 @@ static int planes(plane *p, int tell)
 static struct { u32 at, bytes, stamp; u8 *va, *old; } buffer[MOST_BUFFERS];
 static int buffers;
 static volatile int wanted;                            /* what display_show was last called with */
+volatile unsigned dim_geo;
+volatile int dim_checking, dim_check_res;
+static volatile u32 check_started;
+
+static u32 geometry_of(const plane *p)
+{
+  if (p->out != 1 || p->middle || !p->kind || p->w != MAP_W ||
+      p->h < MAP_H || p->h > 1023 || p->out_h < MAP_H || p->out_h > 1023 ||
+      p->dest_y < 0 || p->dest_y >= p->out_h) return 0;
+  return (u32)p->h | (u32)p->out_h << 10 | (u32)p->dest_y << 20;
+}
+
+void dim_check(int on)
+{
+  if (!on) { check_started = 0; dim_checking = 0; return; }
+  if (!dim_geo || display_state != DISPLAY_MAP || dim_state != DIM_LIVE ||
+      map_output_rows(dim_rows, dim_full) != MAP_FULL_H) return;
+  dim_check_res = 0;
+  u32 now = GetTickCount();
+  check_started = now ? now : 1;
+  dim_checking = 1;
+}
 
 static u32 colour(int kind, int r, int g, int b)
 {
@@ -146,15 +169,61 @@ static int byte(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
  * shorter that takes the less of a half new picture is seen. When the car changes to its other picture only the second step is done again. */
 static u32 *ready;
 static u32 ready_dots, ready_number;
-static int ready_plane = -1;
+static int ready_plane = -1, ready_w, ready_h, ready_check;
 
-static int top_of(const plane *p) { return p->h / 12; }      /* above that the display has a line of text of its own (seen in photos of one car) */
-static void row_of(u32 *row, const plane *p, int k, const u8 *y, const u8 *uv, int w, int h)      /* row k of the map, dot for dot, with black at both sides; k outside of it: all black */
+/* ---- 600 ms smooth light/dark fade on DIM map brightness jumps (adapted from Stormbreaker smooth.c) ---- */
+enum { FADE_MS = 600, FADE_JUMP = 90, FADE_COOL_MS = 3000 };
+static u32 *fade_prev, fade_dots, fade_since, fade_cool;
+static int fade_luma = -1, fade_w, fade_h;
+
+static int sample_luma(const u8 *y, int w, int h)
+{
+  int sum = 0, cnt = 0;
+  for (int r = 8; r < h; r += 16)
+    for (int x = 8; x < w; x += 16) { sum += y[r * w + x]; cnt++; }
+  return cnt ? sum / cnt : 0;
+}
+
+static void fade_reset(void) { fade_since = 0; fade_cool = 0; fade_luma = -1; }
+
+static int fade_weight(u32 now)                        /* 0..255 weight of new frame; 256 means no fade */
+{
+  if (!fade_since) return 256;
+  u32 gone = now - fade_since;
+  if ((int)gone >= FADE_MS) { fade_since = 0; return 256; }
+  return (int)(gone * 255 / FADE_MS);
+}
+
+static void fade_blend_row(u32 *row, const u32 *prev, int w, int alpha)
+{
+  int inv = 255 - alpha;
+  for (int i = 0; i < w; i++) {
+    u32 a = row[i], b = prev[i];
+    u32 r = (((a >> 16 & 255) * (u32)alpha + (b >> 16 & 255) * (u32)inv) >> 8) & 255;
+    u32 g = (((a >> 8 & 255) * (u32)alpha + (b >> 8 & 255) * (u32)inv) >> 8) & 255;
+    u32 bl = (((a & 255) * (u32)alpha + (b & 255) * (u32)inv) >> 8) & 255;
+    row[i] = 0xFF000000u | r << 16 | g << 8 | bl;
+  }
+}
+
+static int top_of(const plane *p, int w, int h)
+{
+  if (w == MAP_W && h == MAP_FULL_H && geometry_of(p)) {
+    int t = map_output_top(p->h, p->out_h, p->dest_y, h) - dim_trim;
+    return t < 0 ? 0 : t;
+  }
+  return p->h / 12;      /* above that the display has a line of text of its own (seen in photos of one car) */
+}
+static void row_of(u32 *row, const plane *p, int k, const u8 *y, const u8 *uv, const u32 *rgb, int w, int h)      /* row k of the map or gauge, dot for dot, with black at both sides; k outside of it: all black */
 {
   int left = (p->w - w) / 2, in = k >= 0 && k < h, i = 0;
   int from = in && left > 0 ? left : 0, end = !in ? 0 : left + w < p->w ? left + w : p->w;
   for (; i < from; i++) row[i] = 0xFF000000u;
-  if (in) {
+  if (in && rgb) {
+    const u32 *src = rgb + k * w + (from - left);
+    copy_fast(row + from, src, (u32)(end - from) * 4);
+    i = end;
+  } else if (in) {
     const u8 *l0 = y + k * w, *c0 = uv + (k / 2) * w;
     if (left >= 0) { row_colours(row + i, l0, c0, w); i += w & ~15; }
     for (; i < end; i++) {
@@ -165,16 +234,40 @@ static void row_of(u32 *row, const plane *p, int k, const u8 *y, const u8 *uv, i
   for (; i < p->w; i++) row[i] = 0xFF000000u;
 }
 
-static int make_ready(const plane *p, const u8 *y, const u8 *uv, int w, int h)
+static int make_ready(const plane *p, const u8 *y, const u8 *uv, const u32 *rgb, int w, int h, int check)
 {
   u32 dots = (u32)p->w * (u32)p->h;
+  int top = top_of(p, w, h);
   if (dots > ready_dots) {
     if (ready) ihu_free(ready);
     ready = ihu_alloc(dots * 4); ready_dots = ready ? dots : 0;
     if (!ready) return 0;
   }
-  for (int j = 0; j < p->h; j++) row_of(ready + j * p->w, p, j - top_of(p), y, uv, w, h);
+  int alpha = (!rgb && fade_prev && fade_w == p->w && fade_h == p->h) ? fade_weight(GetTickCount()) : 256;
+  for (int j = 0; j < p->h; j++) {
+    u32 *row = ready + j * p->w;
+    row_of(row, p, j - top, y, uv, rgb, w, h);
+    if (alpha < 256) fade_blend_row(row, fade_prev + j * p->w, p->w, alpha);
+    if (!rgb && check && w == MAP_W && h == MAP_FULL_H) map_mark_row(row, p->w, p->h, top, j);
+  }
   return 1;
+}
+
+static int map_has_edge(const plane *p, const u8 *to, int row, u32 ink)
+{
+  if (row < 0 || row >= p->h) return 0;
+  const u8 *line = to + p->start + (u32)row * p->stride;
+  int cx = (p->w - MAP_W) / 2 + MAP_W / 2;
+  if (cx < 0 || cx >= p->w) return 0;
+  if (p->kind == ARGB8888) return ((const volatile u32 *)line)[cx] == ink;
+  return ((const volatile u16 *)line)[cx] == colour(p->kind, ink >> 16 & 255, ink >> 8 & 255, ink & 255);
+}
+
+static void read_marks(const plane *p, const u8 *to)
+{
+  int top = map_output_top(p->h, p->out_h, p->dest_y, MAP_FULL_H);
+  dim_check_res = 1 + map_has_edge(p, to, top + MAP_H - 1, MAP_EDGE_384)
+                  + 2 * map_has_edge(p, to, top + MAP_FULL_H - 1, MAP_EDGE_440);
 }
 
 static void go_over(const plane *p, u8 *to)
@@ -213,7 +306,7 @@ static int aside_never;
 
 static int ours(u32 at) { return at == aside.at || at == aside.at + aside.room; }
 static void lead(volatile u32 *reg, u32 first, u32 second) { reg[0] = first; reg[1] = second; }      /* DSA0R, DSA1R: taken over by the chip between two pictures */
-void display_crashed(void) { display30_crashed(); if (aside.on) { lead(aside.reg, aside.was[0], aside.was[1]); aside.let_go = 1; } }      /* if the program goes on after all, show_thread() leads it aside again */
+void display_crashed(void) { display30_crashed(); if (aside.on) { lead(aside.reg, aside.was[0], aside.was[1]); aside.let_go = 1; } }
 
 static int in_use(int layer)
 {
@@ -246,7 +339,7 @@ static void *piece_of(u32 stride, u32 all, u32 *at, u32 *about)      /* about: s
 }
 int piece_make(piece *p, u32 stride, u32 rows)
 {
-  return dll_load("libomxr_core.dll") && piece_make_any(p, stride, rows);      /* not on an IHU 3.0: its graphics are not known */
+  return dll_load("libomxr_core.dll") && piece_make_any(p, stride, rows);
 }
 int piece_make_any(piece *p, u32 stride, u32 rows)
 {
@@ -353,20 +446,31 @@ static void aside_end(void)
 
 /* The map goes where nothing is on show, then the layer is led there: no half picture is seen. Row by row, each from the processor's own fast memory,
  * and the black above and below only once: the whole picture made ready first, and then copied, took 20 ms beside the middle screen. */
-static void aside_show(const plane *p, const u8 *y, const u8 *uv, int w, int h)
+static void aside_show(const plane *p, const u8 *y, const u8 *uv, const u32 *rgb, int w, int h, int check)
 {
   static u32 row[2048] __attribute__((aligned(64)));
-  static int was_h;
+  static int was_h, was_top = -1, was_check;
+  u32 dots = (u32)p->w * (u32)p->h;
+  if (!rgb && dots > fade_dots && dots <= 2048u * 1024u) {
+    u32 *buf = ihu_alloc(dots * 4);
+    if (buf) { if (fade_prev) ihu_free(fade_prev); fade_prev = buf; fade_dots = dots; fade_w = 0; fade_h = 0; }
+  }
+  int alpha = (!rgb && fade_prev && fade_w == p->w && fade_h == p->h) ? fade_weight(GetTickCount()) : 256;
   aside.slot ^= 1;
   u8 *to = aside.va + (aside.slot ? aside.room : 0);
-  int top = top_of(p), all = !(aside.bordered >> aside.slot & 1);
-  if (h != was_h) { was_h = h; aside.bordered = 0; all = 1; }
+  int top = top_of(p, w, h), all = !(aside.bordered >> aside.slot & 1);
+  if (h != was_h || top != was_top || check != was_check || alpha < 256) { was_h = h; was_top = top; was_check = check; aside.bordered = 0; all = 1; }
   aside.bordered |= 1 << aside.slot;
   for (int j = all ? 0 : top; j < (all || top + h > p->h ? p->h : top + h); j++) {
-    row_of(row, p, j - top, y, uv, w, h);
+    row_of(row, p, j - top, y, uv, rgb, w, h);
+    if (!rgb && fade_prev && alpha == 256) copy_fast(fade_prev + j * p->w, row, (u32)p->w * 4);
+    if (alpha < 256) fade_blend_row(row, fade_prev + j * p->w, p->w, alpha);
+    if (!rgb && check && w == MAP_W && h == MAP_FULL_H) map_mark_row(row, p->w, p->h, top, j);
     copy_large(to + p->start + (u32)j * p->stride, (const u8 *)row, (u32)p->w * 4);
   }
+  if (!rgb && fade_prev && alpha == 256) { fade_w = p->w; fade_h = p->h; }
   (void)*(volatile u32 *)(to + p->bytes - 4);          /* read back: all has arrived there */
+  if (!rgb && check) read_marks(p, to);
   lead(aside.reg, aside.at + (aside.slot ? aside.room : 0), aside.at + (aside.slot ? aside.room : 0));
   aside.led = GetTickCount(); aside.leads++;
   if (p->hidden && aside.tries < 20 && !REG(ORDER[1])) {      /* shown only now that our picture is there. A car that hides it again and again has its reason */
@@ -378,6 +482,9 @@ static void aside_show(const plane *p, const u8 *y, const u8 *uv, int w, int h)
 
 static void put_back(void)
 {
+  dim_geo = check_started = 0;
+  dim_checking = dim_check_res = 0;
+  fade_reset();
   aside_end();
   while (buffers) {
     buffers--;
@@ -391,7 +498,8 @@ static DWORD show_thread(void *unused)
 {
   static plane p[MOST_PLANES];
   u32 window = 0, taken = 0, before[MOST_PLANES] = { 0 }, began = GetTickCount(), drawn = 0, changed = 0, spent = 0, number = 1, seen = 0, last = 0, cost = 0, shown = 0;
-  int what = (int)(u32)unused, there = 0, end = DISPLAY_OFF;      /* not `wanted`, which may be another by now */
+  int what = (int)(u32)unused, there = 0, end = DISPLAY_OFF, last_top = -1, last_height = 0, last_target = -1;      /* not `wanted`, which may be another by now */
+  u32 last_check = 0, last_geometry = 0;
   touch_stack(8);
   ready_plane = -1;
   planes(p, 1);
@@ -400,13 +508,62 @@ static DWORD show_thread(void *unused)
     if (wanted != what) break;
     if (t - window >= 10000) { window = t; aside.again = 0; aside.tries = 0; }      /* only a car that does it all the time is given way to */
     const u8 *y = 0, *uv = 0;
+    const u32 *rgb = 0;
     unsigned newest = map_pictures;
-    int w = 0, h = 0;
-    if (!(y = map_look(&uv, &w, &h))) { if (buffers || aside.on) put_back(); Sleep(100); continue; }
-    if (seen != newest && t - last >= (u32)map_gap() && t - last >= 2 * cost && carplay_waits() < 6) { number++; last = t; seen = newest; }
-    int n = planes(p, 0);
+    int w = GAUGE_W, h = GAUGE_H;
+    if (what == DISPLAY_MAP) {
+      w = 0; h = 0;
+      if (!(y = map_look(&uv, &w, &h))) { if (buffers || aside.on) put_back(); Sleep(100); continue; }
+    } else if (what == DISPLAY_GAUGE) {
+      if (!(rgb = gauge_look(&newest))) { if (buffers || aside.on) put_back(); Sleep(100); continue; }
+    } else {
+      break;
+    }
+    int top = -1;
+    if (what == DISPLAY_MAP && w == MAP_W && map_extended(h)) {
+      if (dim_state != DIM_LIVE || (top = map_window(&y, &uv, w, &h, dim_view, dim_full, dim_guidance_y)) < 0) {
+        if (buffers || aside.on) put_back();
+        Sleep(100);
+        continue;
+      }
+    }
+    int n = planes(p, 0), target = -1;
+    u32 geometry = 0;
+    if (what == DISPLAY_MAP && top >= 0 && h == MAP_FULL_H) {
+      for (int i = 0; i < n; i++) {
+        if (p[i].hidden && aside_never) continue;
+        geometry = geometry_of(&p[i]);
+        if (geometry) { target = i; break; }
+      }
+    }
+    int target_changed = geometry != last_geometry || target != last_target;
+    if (target_changed || top != last_top) {
+      dim_geo = check_started = 0;
+      dim_checking = dim_check_res = 0;
+    }
+    u32 start = check_started;
+    if (start && !map_check_active(start, GetTickCount())) { check_started = start = 0; dim_checking = 0; }
+    if (what == DISPLAY_MAP && seen != newest && y && w > 0 && h > 0) {
+      int luma = sample_luma(y, w, h);
+      if (fade_luma >= 0 && !fade_since) {
+        int diff = luma - fade_luma;
+        if ((diff >= FADE_JUMP || diff <= -FADE_JUMP) && (!fade_cool || t - fade_cool >= FADE_COOL_MS)) {
+          fade_since = t | 1; fade_cool = t | 1;
+          LOG("[screen] map brightness jump %d -> %d: 600ms fade", fade_luma, luma);
+        }
+      }
+      fade_luma = luma;
+    }
+    u32 gap = what == DISPLAY_GAUGE ? 200u : (u32)map_gap();
+    if (top != last_top || h != last_height || start != last_check || target_changed ||
+        (fade_since && t - last >= 33 && carplay_waits() < 6) ||
+        (seen != newest && t - last >= gap && t - last >= 2 * cost && (what == DISPLAY_GAUGE || carplay_waits() < 6))) {
+      number++; last = t; seen = newest; last_top = top; last_height = h;
+      last_check = start; last_geometry = geometry; last_target = target;
+    }
     for (int i = 0; i < n; i++) {
       if (p[i].middle || !p[i].kind || (p[i].hidden && aside_never)) continue;      /* a hidden one painted over would show the car's own map at every change */
+      int check = what == DISPLAY_MAP && i == target && start != 0;
       there = 1;
       if (aside.on && (taken_back() || p[i].bytes > aside.room || aside.again > 100)) { LOG("[screen] layer %d is given back: %u bytes, set up again %u times", aside.layer, p[i].bytes, aside.again); aside_never = 1; put_back(); break; }      /* with the next look the other way */
       int was_on = aside.on;
@@ -425,7 +582,8 @@ static DWORD show_thread(void *unused)
         if (before[i] != 1u + (u32)p[i].shown) { before[i] = 1u + (u32)p[i].shown; changed++; }      /* unseen now */
         if (shown == number && !again && !(p[i].hidden && aside.tries < 20)) continue;
         u32 s = GetTickCount();
-        aside_show(&p[i], y, uv, w, h);
+        aside_show(&p[i], y, uv, rgb, w, h, check);
+        if (i == target) dim_geo = geometry;
         shown = number; drawn++; display_drawn++; cost = GetTickCount() - s; spent += cost; display_ms += cost;
         continue;
       }
@@ -438,14 +596,17 @@ static DWORD show_thread(void *unused)
       if (flipped) { before[i] = now; changed++; }
       if (!flipped && buffer[b].stamp == number) continue;
       u32 s = GetTickCount();
-      if (ready_plane != i || ready_number != number) {
+      if (ready_plane != i || ready_number != number || ready_w != p[i].w || ready_h != p[i].h || ready_check != check) {
         ready_plane = -1;
-        if (!make_ready(&p[i], y, uv, w, h)) continue;
+        if (!make_ready(&p[i], y, uv, rgb, w, h, check)) continue;
         ready_plane = i; ready_number = number;
+        ready_w = p[i].w; ready_h = p[i].h; ready_check = check;
       }
       int other = c >= 0 && p[i].shown;                /* the one on show first */
       go_over(&p[i], buffer[other ? c : b].va);
+      if (check) read_marks(&p[i], buffer[other ? c : b].va);
       if (c >= 0) go_over(&p[i], buffer[other ? b : c].va);
+      if (i == target) dim_geo = geometry;
       buffer[b].stamp = number;
       drawn++; display_drawn++; cost = GetTickCount() - s; spent += cost; display_ms += cost;      /* never more than half of the time: the middle screen comes first */
     }
@@ -460,10 +621,11 @@ static DWORD show_thread(void *unused)
 
 static DWORD show30_thread(void *what) { display_state = display30_run(&wanted, (int)what); return 0; }
 
-void display_show(int what)                            /* 0: off, 1: the iPhone's map */
+void display_show(int what)                            /* 0: off, 1: the iPhone's map, 2: gauge.c's car-front range screen */
 {
   if (!what) { wanted = 0; return; }
   if (display_state > 0) return;
+  if (carplay_plane && what == DISPLAY_GAUGE) return;
   wanted = what;
   display_state = what;
   HANDLE thread = thread_start("driver display", carplay_plane ? show30_thread : show_thread, (void *)what, 0, 252);

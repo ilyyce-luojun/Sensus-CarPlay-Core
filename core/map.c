@@ -9,20 +9,22 @@
 #include "internal.h"
 #include "h264.h"
 #include "inside.h"
+#include "map_view.h"
 
 volatile int dim_state, dim_rate;                      /* DIM_..., and what was chosen last */
+volatile int dim_view, dim_full, dim_rows, dim_requested_rows, dim_guidance_y;
+volatile unsigned dim_lib_sum;
 static volatile int on, changed;                       /* from the page */
 static int stream_now(void);
 static int strikes, slow;                              /* see dim_watch */
 /* An IHU 3.0 has one decoder, which the middle screen needs, and a weak processor: 14 to 15 a second went well in a car when 15 were asked for, and of 30 it drew 10
  * (Stormbreaker 0.1.8 and 0.1.12). Whatever is chosen counts as "on" there */
 enum { RATE_30 = 15 };
-static u32 asked_rate(void) { return carplay_plane ? RATE_30 : (u32)dim_rate; }
-enum { MAP_W = 640, MAP_H = 384 };                     /* the rows of the driver display that can be seen, in whole blocks of 16 */
+static u32 asked_rate(void) { return carplay_plane ? RATE_30 : (u32)map_request(dim_rate, dim_view, dim_full).fps; }
 /* What can be seen of it between the gauges, measured on a photo of the test colours: 463 of the 640 dots at the narrowest place, in the middle. An
  * iPhone puts the turn card at the side from 660 * 0.153 mm / (115 mm / 640) = 562 dots on, and above the map only if 0.3 of the height is more than
  * 115 * 0.153 / (115 / 640) = 98 dots, so at least 327. */
-enum { SAFE_X = 96, SAFE_Y = 16, SAFE_W = 448, SAFE_H = 352 };
+enum { SAFE_X = 96, SAFE_W = 448 };
 /* topAligned: the turn card is above the map. Without it an iPhone puts the card in a column at the side while it navigates, and moves the
  * middle of the map away from that (0.10.1, in a car); it keeps room for the column even where no card is shown. */
 static const char URL[] = "maps:/car/instrumentcluster?showETA=yes&maneuverLayout=topAligned";      /* the map with the next turn */
@@ -48,8 +50,9 @@ static int ready(u32 now)
     u32 first = __builtin_offsetof(inside, width), bytes = __builtin_offsetof(inside, room) - first, texts = __builtin_offsetof(inside, key_url), text_bytes = __builtin_offsetof(inside, on) - texts;
     u32 at = into_room(INSIDE_ROOM + INSIDE_RING), ring = at + INSIDE_ROOM;
     if (!p || !at) { LOGE("[map] no memory in DiPO.exe, error %u", GetLastError()); if (p) ihu_free(p); return DIM_CLOSED; }
-    p->width = MAP_W; p->height = MAP_H; p->wide_mm = 115; p->high_mm = 69; p->fps = asked_rate();      /* as many dots in a millimetre as on the middle screen */
-    p->safe[0] = SAFE_X; p->safe[1] = SAFE_Y; p->safe[2] = SAFE_W; p->safe[3] = SAFE_H;
+    map_size size = carplay_plane ? (map_size){ MAP_H, 69, RATE_30, 16, 352 } : map_request(dim_rate, dim_view, dim_full);
+    p->width = MAP_W; p->height = (u32)size.height; p->wide_mm = 115; p->high_mm = (u32)size.high_mm; p->fps = (u32)size.fps;
+    p->safe[0] = SAFE_X; p->safe[1] = (u32)size.safe_y; p->safe[2] = SAFE_W; p->safe[3] = (u32)size.safe_h;
     fmt(p->key_url, sizeof p->key_url, "initialURL"); fmt(p->key_features, sizeof p->key_features, "enabledFeatures"); fmt(p->alt, sizeof p->alt, "altScreen");
     fmt(p->areas, sizeof p->areas, "viewAreas"); fmt(p->key_first, sizeof p->key_first, "initialViewArea"); fmt(p->key_safe, sizeof p->key_safe, "safeArea");
     fmt(p->key_x, sizeof p->key_x, "originXPixels"); fmt(p->key_y, sizeof p->key_y, "originYPixels"); fmt(p->show, sizeof p->show, "showUI"); fmt(p->extended, sizeof p->extended, "extendedFeatures");
@@ -57,7 +60,15 @@ static int ready(u32 now)
     int ok = dipo_poke(AT(width), &p->width, bytes) && dipo_poke(AT(key_url), p->key_url, text_bytes) && dipo_poke(AT(ring), &ring, 4) && dipo_poke(AT(room), &at, 4);      /* room is last: with it, all is there */
     ihu_free(p);
     if (!ok) return DIM_CLOSED;
+    dim_guidance_y = size.height == MAP_GUIDANCE ? size.safe_y : 0;
+    dim_requested_rows = size.height;
     LOG("[map] %u KB for its pictures at %x", (INSIDE_ROOM + INSIDE_RING) >> 10, at);
+  } else {
+    u32 height = 0, card_y = 0;
+    if (dipo_peek(AT(height), &height, sizeof height)) {
+      if (height == MAP_GUIDANCE && dipo_peek(AT(safe[1]), &card_y, sizeof card_y)) dim_guidance_y = (int)card_y;
+      dim_requested_rows = (int)height;
+    }
   }
   room_in = there;
   return 1;
@@ -122,6 +133,7 @@ static void settings(const u8 *a, u32 n, u32 now)      /* an "avcC" record: the 
   if (!good || s.width < 16 || s.height < 16 || s.width > 1280 || s.height > 1024) { LOGE("[map] a stream that cannot be shown"); return; }
   if (!running || s.width != shape.width || s.height != shape.height) {
     shape = s; running = 1;
+    dim_rows = s.width == MAP_W ? s.height : -1;
     LOG("[map] the iPhone sends %dx%d, profile %d, level %d", s.width, s.height, s.profile, s.level);
     map_start((s.width + 15) & ~15, (s.height + 15) & ~15, 0, 0, s.width, s.height);
   }
@@ -152,7 +164,7 @@ static void begin(u32 now)                             /* a stream that runs alr
 {
   u32 n = 0, start = 0, put = 0;
   if (!record && !(record = ihu_alloc(INSIDE_ROOM + 8))) return;
-  running = 0; frames = 0; need_key = over = wants_key = asks = asks_all = 0; began_at = now;
+  running = 0; dim_rows = 0; frames = 0; need_key = over = wants_key = asks = asks_all = 0; began_at = now;
   if (!dipo_peek(AT(start), &start, 4) || !dipo_peek(AT(put), &put, 4)) return;
   at = start;
   if (put - start <= INSIDE_RING) return;              /* all of it is there still */
@@ -175,22 +187,31 @@ static void take(u32 now)
   }
 }
 
-static void stop(void) { if (running) map_stop(); running = 0; }
+static void stop(void) { if (running) map_stop(); running = 0; dim_rows = 0; }
 
 /* ---- */
 static void give_up(int why) { LOGE("[map] turned off: %d", why); stop(); on = 0; dim_state = why; map_mark(0); }
 
 static int stream, active, told, lost;                 /* the iPhone sends; `on` has reached DiPO.exe; the rate it was told, -1: none; it was unplugged while it sent */
+static int pending_rows, pending_guidance_y;
+static int told_key(void) { return carplay_plane ? RATE_30 : (dim_rate * 16 + dim_view * 2 + (dim_full != 0)); }
 static int stream_now(void) { return stream; }
 static int tell(u32 want)                              /* what the next iPhone is to be told */
 {
-  u32 rate = asked_rate();
+  map_size size = carplay_plane ? (map_size){ MAP_H, 69, RATE_30, 16, 352 } : map_request(dim_rate, dim_view, dim_full);
+  u32 dims[5] = { MAP_W, (u32)size.height, 115, (u32)size.high_mm, (u32)size.fps };
+  u32 safe[4] = { SAFE_X, (u32)size.safe_y, SAFE_W, (u32)size.safe_h };
   char url[sizeof ((inside *)0)->url] = { 0 };
   fmt(url, sizeof url, "%s", URL);
-  return dipo_poke(AT(url), url, sizeof url) && dipo_poke(AT(fps), &rate, 4) && dipo_poke(AT(on), &want, 4);
+  if (!dipo_poke(AT(width), dims, sizeof dims) || !dipo_poke(AT(safe), safe, sizeof safe) ||
+      !dipo_poke(AT(url), url, sizeof url) || !dipo_poke(AT(on), &want, 4)) return 0;
+  pending_guidance_y = size.height == MAP_GUIDANCE ? size.safe_y : 0;
+  pending_rows = size.height;
+  if (!stream) { dim_guidance_y = pending_guidance_y; dim_requested_rows = pending_rows; }
+  return 1;
 }
 
-int map_gap(void) { return dim_rate > 30 && !carplay_plane ? 15 : 30; }  /* ms from one picture on the driver display to the next, at least: its chip takes over a new one 60 times a second */
+int map_gap(void) { return !carplay_plane && asked_rate() > 30 ? 15 : 30; }
 
 /* The middle screen comes first. Step 1: the map is not drawn any more, and the car's own is there again. Step 2: it is not decoded any more
  * either, which is not to be undone before the iPhone connects anew. */
@@ -253,7 +274,7 @@ void map_beat(u32 now, int session)                    /* session: 3, 4: an iPho
     int r = ready(now);
     if (r < 0) { give_up(r); return; }
     if (!r) return;
-    active = 0; told = dim_rate;
+    active = 0; told = told_key();
   }
   into_ready(now);
   if (!active) {
@@ -276,7 +297,9 @@ void map_beat(u32 now, int session)                    /* session: 3, 4: an iPho
     if (memcmp(&is, &was, sizeof is))
       LOG("[map] told %u times, connected %u, asked for streams %u, for the map %u; the stream has come %u, ended %u; port %u, kind of key %u, bad %u, error %x", is.infos, is.sessions, is.setups, is.asked, is.came, is.ended, is.port, is.sealed, is.bad, is.error);
     if (is.infos != was.infos) {
-      told = dim_rate; since = now;
+      told = told_key(); since = now;
+      dim_requested_rows = pending_rows ? pending_rows : (carplay_plane ? MAP_H : map_request(dim_rate, dim_view, dim_full).height);
+      dim_guidance_y = dim_requested_rows == MAP_GUIDANCE ? pending_guidance_y : 0;
       map_trying(1);
       if (!phone && (!tries_at || now - tries_at > 5000)) { tries_at = now | 1; tries++; }
     }
@@ -287,7 +310,14 @@ void map_beat(u32 now, int session)                    /* session: 3, 4: an iPho
     if (!stream) stop();
     was = is;
     int live = stream && frames && !need_key && !map_failed && !slow;
-    dim_state = stream && map_failed ? DIM_NO_DECODER : slow ? DIM_TOO_SLOW : !phone && !stream ? DIM_WAITS : told != dim_rate || (stream && over) ? DIM_REPLUG : live ? DIM_LIVE : (stream && wants_key) || now - since < 20000 ? DIM_ASKED : DIM_NONE;
+    int want_rows = carplay_plane ? MAP_H : map_request(dim_rate, dim_view, dim_full).height;
+    int restart_needed = !carplay_plane && live && ((dim_rows == MAP_GUIDANCE && !map_guidance_valid(dim_guidance_y)) ||
+                                                    (map_extended(dim_rows) && !map_layout_matches(dim_rows)));
+    int want_guidance_y = (!carplay_plane && want_rows == MAP_GUIDANCE) ? map_request(dim_rate, dim_view, dim_full).safe_y : 0;
+    int replug_needed = (told != told_key() && !(live && dim_rows == want_rows && (want_rows != MAP_GUIDANCE || dim_guidance_y == want_guidance_y))) || (stream && over);
+    if (restart_needed) live = 0;
+    dim_state = stream && map_failed ? DIM_NO_DECODER : slow ? DIM_TOO_SLOW : !phone && !stream ? DIM_WAITS : restart_needed ? DIM_RESTART : replug_needed ? DIM_REPLUG : live ? DIM_LIVE : (stream && wants_key) || now - since < 20000 ? DIM_ASKED : DIM_NONE;
+    if (live && display_state == DISPLAY_GAUGE) display_show(0);
     if (live && display_state <= 0 && (display_state != DISPLAY_NONE || !drawn_at || now - drawn_at > 10000)) { drawn_at = now | 1; display_show(1); }
     if (!live && display_state == DISPLAY_MAP) display_show(0);
     numbers(now);
@@ -297,7 +327,7 @@ void map_beat(u32 now, int session)                    /* session: 3, 4: an iPho
   ask_for_key(now, session);
 }
 
-void map_gone(void) { stop(); stream = active = 0; there = 0; if (on) dim_state = DIM_WAITS; }      /* DiPO.exe has ended, and with it all that was in it */
+void map_gone(void) { stop(); stream = active = 0; there = 0; dim_requested_rows = dim_guidance_y = pending_rows = pending_guidance_y = 0; if (on) dim_state = DIM_WAITS; }
 void dim_map(int rate)
 {
   if (rate) dim_rate = rate > 30 ? 60 : 30;
@@ -305,4 +335,17 @@ void dim_map(int rate)
   no_asking = 0; keep_mark(L"key-bad", 0);             /* chosen anew: it may be tried again */
 }
 void dim_way(int chip) { dim_chip = chip != 0; keep_mark(L"map-chip", dim_chip); }      /* from the next connection on: another decoder would need a whole picture */
+void dim_view_set(int view)
+{
+  if (view < 0 || view >= DIM_VIEWS) return;
+  dim_view = view;
+  map_layout_mark(dim_view, dim_full);
+  changed = 1;
+}
+void dim_full_set(int full_h)
+{
+  dim_full = full_h != 0;
+  map_layout_mark(dim_view, dim_full);
+  changed = 1;
+}
 void map_was_on(int rate) { no_asking = has_mark(L"key-bad"); dim_rate = rate; dim_state = DIM_WAITS; on = 1; changed = 1; }

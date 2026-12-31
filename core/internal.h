@@ -64,6 +64,7 @@ int carplay_waits(void);                               /* how many pictures of t
 int has_mark(const wchar_t *name);                     /* a file of that name in data */
 void keep_mark(const wchar_t *name, int on);
 void map_mark(int rate);                               /* remembers it for the next start; 0: off */
+void map_layout_mark(int view, int full);
 void map_asking(int on);                               /* the same while an iPhone is asked for a whole picture of the map */
 void carplay_rate(void);                               /* way->fps() gives another number now: for the iPhone's next connection */
 u32 carplay_keys(void);                                /* whole pictures of the middle screen so far */
@@ -102,7 +103,7 @@ void map_stop(void);
 const u8 *map_look(const u8 **uv, int *w, int *h);     /* the newest picture. display.c's thread only; it stays valid until its next call */
 
 /* ---- display.c ---- */
-enum { DISPLAY_NONE = -1, DISPLAY_OFF, DISPLAY_MAP };  /* NONE: no other screen that can be drawn on */
+enum { DISPLAY_NONE = -1, DISPLAY_OFF, DISPLAY_MAP, DISPLAY_GAUGE };  /* NONE: no other screen that can be drawn on */
 extern volatile int display_state;
 extern unsigned display_drawn, display_ms;
 typedef struct { void *it; u8 *va; u32 at, bytes, about[8]; } piece;      /* memory that the graphics can read too: ours, not cached; where it is; what the unit's EGL wants to know of it */
@@ -114,6 +115,12 @@ void memory_unmap(u8 *va);
 void piece_end(piece *p);
 void display_crashed(void);                            /* the car's own picture back, before anything else */
 void display_show(int what);
+
+/* ---- car_info.c & gauge.c ---- */
+enum { GAUGE_W = 640, GAUGE_H = 384 };
+typedef struct { int any, known, night, unit[3], value[4]; u8 now[14], normal[14]; } car_facts;
+extern car_facts car_is;
+const u32 *gauge_look(unsigned *number);
 
 /* ---- display30.c ---- */
 int display30_run(const volatile int *wanted, int what);

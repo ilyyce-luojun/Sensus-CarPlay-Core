@@ -17,6 +17,7 @@
 
 volatile unsigned carplay_sum;
 volatile int carplay_plane, carplay_lent, carplay_route, carplay_link, carplay_size, carplay_live, carplay_x, carplay_y, carplay_w, carplay_h;
+volatile int look_state, car_art, marks_cleared, dim_trim;
 static volatile int wanted, full, new_size, presses, may_under;      /* from the page */
 volatile int ending;
 
@@ -795,6 +796,12 @@ void keep_mark(const wchar_t *name, int on) { if (on) leave_mark(name); else no_
 
 /* the map for the driver display: whether it was on, and whether the unit went down with it (map.c) */
 void map_mark(int rate) { keep_mark(L"dim-30", rate == 30); keep_mark(L"dim-60", rate == 60); }
+void map_layout_mark(int view, int full_h)
+{
+  keep_mark(L"dim-ahead", view == 1);
+  keep_mark(L"dim-more-ahead", view == 2);
+  keep_mark(L"dim-full-height", full_h != 0);
+}
 void map_trying(int on) { if (on) leave_mark(L"map-try"); else { no_mark(L"map-try"); no_mark(L"map-try-2"); } }
 void map_asking(int on) { static int is; if (is != on) keep_mark(L"key-try", is = on); }
 static void map_remembered(void)
@@ -802,12 +809,52 @@ static void map_remembered(void)
   if (there(L"key-try")) { LOGE("[map] the last start ended while the iPhone was asked for a whole picture of the map: not asked any more"); no_mark(L"key-try"); leave_mark(L"key-bad"); }
   int rate = there(L"dim-60") ? 60 : there(L"dim-30") ? 30 : 0;
   dim_chip = there(L"map-chip");                       /* up to 0.3.0 the page had a choice, in dim-chip: not read any more */
+  dim_view = there(L"dim-more-ahead") ? 2 : there(L"dim-ahead") ? 1 : 0;
+  dim_full = there(L"dim-full-height") ? 1 : 0;
+  dim_trim = there(L"dim-trim-12") ? 12 : there(L"dim-trim-8") ? 8 : there(L"dim-trim-4") ? 4 : 0;
+  gauge_on = there(L"gauge") ? 1 : 0;
+  look_state = there(L"look-day") ? 1 : there(L"look-night") ? 2 : 0;
+  car_art = there(L"car-s90") ? 1 : 0;
   if (there(L"soft-try")) { LOGE("[map] the last start ended while the processor's decoder began: the unit's own is used"); no_mark(L"soft-try"); dim_chip = 1; leave_mark(L"map-chip"); }
   if (!rate) return;
   if (there(L"map-try-2") && there(L"map-try")) { LOGE("[map] twice the unit went down while the iPhone connected: it is left off"); map_trying(0); map_mark(0); dim_state = DIM_GIVEN_UP; return; }
   if (there(L"map-try")) { LOG("[map] the unit went down while the iPhone connected"); leave_mark(L"map-try-2"); no_mark(L"map-try"); }
   LOG("[map] it was on, %d a second", rate);
   map_was_on(rate);
+}
+
+void look_set(int look)
+{
+  if (look < 0 || look > 2) return;
+  look_state = look;
+  keep_mark(L"look-day", look == 1);
+  keep_mark(L"look-night", look == 2);
+}
+
+void car_art_set(int which)
+{
+  car_art = which != 0;
+  keep_mark(L"car-s90", car_art);
+}
+
+void dim_trim_set(int trim)
+{
+  int t = trim >= 12 ? 12 : trim >= 8 ? 8 : trim >= 4 ? 4 : 0;
+  dim_trim = t;
+  keep_mark(L"dim-trim-4", t == 4);
+  keep_mark(L"dim-trim-8", t == 8);
+  keep_mark(L"dim-trim-12", t == 12);
+}
+
+void core_clear_marks(void)
+{
+  static const wchar_t *const guards[] = {
+    L"full-try", L"plain-try", L"map-try", L"map-try-2", L"key-try", L"key-bad",
+    L"soft-try", L"memory-try", L"share-bad", L"direct-bad"
+  };
+  for (unsigned i = 0; i < sizeof guards / sizeof *guards; i++) no_mark(guards[i]);
+  marks_cleared++;
+  LOG("[car] protection marks cleared by user (%d)", marks_cleared);
 }
 
 static void first_size(void)
@@ -1119,11 +1166,13 @@ static int kept_now(u32 first, u32 end)                /* how many there are in 
 
 /* A touch is passed on when the page says that it was pressed. The unit does not tell the page of every swipe, so one that begins on the
  * picture is passed on without that; a tap is not, as it may be meant for something of the unit's over the picture. */
+enum { OLD_TOUCH_MS = 1500, FROM_OUTSIDE_MS = 60 };
 static DWORD fingers(void *unused)
 {
   const touch *t = fingered.t;
   int (*name_finger)(BYTE, const u32 *, u32) = 0;
   int done = 0, waits = 0, named = 0, tried = 0, mode = PLACE_NONE;
+  u32 outside = 0, outside_at = 0;                     /* this finger came in from outside the picture; up to when that was seen */
   u32 before = 0, named_at = 0, second = 0;            /* second: another finger that was down while one was passed on */
   (void)unused;
   touch_stack(4);
@@ -1150,13 +1199,16 @@ static DWORD fingers(void *unused)
     for (i = n - 1; i >= 0 && t[i].finger == t[n - 1].finger && (!before || (int)(whole(t[i].time) - before) > 0); i--) {
       if (t[i].down) from = i; else if (from >= 0) break;      /* the touch before, of the same number */
     }
-    if (from >= 0 && (int)(now - whole(t[from].time)) > 1500) from = -1;      /* an old one, that was not for the picture */
+    if (from >= 0 && (int)(now - whole(t[from].time)) > OLD_TOUCH_MS) from = -1;      /* an old one, that was not for the picture */
     int swipe = 0;
     if (from >= 0 && !pressed && now - named_at > 100) {       /* until then DiPO.exe may still have what was just passed on */
       const touch *f = &t[from];
       for (i = from + 1; i < n; i++) if (t[i].down && apart(t[i].x, f->x) + apart(t[i].y, f->y) > 24) swipe = 1;
-      /* what is outside the picture is kept as "up, in its corner": this one came in from there */
-      if (from && !f[-1].down && f[-1].x == (u32)carplay_x && f[-1].y == (u32)carplay_y && whole(f->time) - whole(f[-1].time) < 60) swipe = 0;
+      u32 begins = whole(f->time);
+      for (i = from - 1; i >= 0; i--) if (t[i].finger == f->finger) { if (!t[i].down) break; begins = whole(t[i].time); }
+      if (i >= 0) outside = t[i].x == (u32)carplay_x && t[i].y == (u32)carplay_y && begins - whole(t[i].time) < FROM_OUTSIDE_MS ? f->finger : 0;
+      else if (n < KEPT_MOST || f->finger != outside || outside_at - begins > OLD_TOUCH_MS) outside = 0;
+      if (outside) { outside_at = whole(t[n - 1].time); swipe = 0; }
     }
     if (from < 0 || (!pressed && !swipe)) {
       if (pressed && ++waits > 50) {
@@ -1165,7 +1217,7 @@ static DWORD fingers(void *unused)
       }
       continue;
     }
-    before = whole(t[n - 1].time); named_at = now; done = presses; waits = 0;
+    before = whole(t[n - 1].time); named_at = now; done = presses; waits = 0; outside = 0;
     if (!named++) log_sync();
     if (carplay_plane) trace(PATH_FINGER);
     /* shortcut: of a touch during which the 16 bits begin anew, what came after that and before this call is left out; matters once in thousands */

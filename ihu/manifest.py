@@ -27,6 +27,8 @@ def write_manifest(c, out):
     UTF-16 with a byte-order mark, plain line feeds, this key order, AppStatus "Debug".
     (The first car test showed a tile that would not open with the earlier layout.)"""
     name, exe = c["ApplicationName"], c["ViewProcess"]
+    cn_name = c.get("ApplicationNameCN", name)
+    tts_name = c.get("ApplicationNameTTS", name)
     L = ["[Common]",
          "FormatVersion           = 4",
          "PackageID               = 0x%08X" % int(c["PackageID"], 0),
@@ -46,10 +48,11 @@ def write_manifest(c, out):
     L += ['ServiceProcessName%d\t\t= "%s"' % (i, c["ServiceProcess%d" % i]) for i in range(1, 5) if "ServiceProcess%d" % i in c]
     L.append("")
     for lang in NAME_LANGS:
-        L += ["[ApplicationName%s]" % lang, 'ApplicationName                       = "%s"' % name]
+        shown = cn_name if lang.startswith("CHINESE_") else name
+        L += ["[ApplicationName%s]" % lang, 'ApplicationName                       = "%s"' % shown]
     L.append("")
     for lang in TTS_LANGS:
-        L += ["[TTSName%s]" % lang, 'ApplicationNameTTS     = "%s"' % name]
+        L += ["[TTSName%s]" % lang, 'ApplicationNameTTS     = "%s"' % tts_name]
     project = os.path.splitext(exe)[0]
     L += ["", "[Framework]", 'BuildVersion = "v%s"' % c["VersionName"], 'IhuGenerations = "ALL"', 'AppStatus   = "Debug"',
           'AppIcon     = "tile_icon.png"', 'ProjectApplicationName = "%s"' % project, 'ProjectName = "%s"' % project, ""]
