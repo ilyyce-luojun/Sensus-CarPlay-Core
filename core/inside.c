@@ -92,6 +92,30 @@ HERE static int areas(inside *p, u32 screen)
   drop(p, key_safe); drop(p, key); drop(p, list); drop(p, safe); drop(p, whole);
   return ok;
 }
+HERE static void apply_main_dock(inside *p, u32 screens)
+{
+  u32 dock = p->dock;
+  int e = 0;
+  if (dock != DOCK_BOTTOM && dock != DOCK_SIDE) return;
+  if (!FN(f1, LIB(p->at.list_count))(screens)) return;
+  u32 main_s = FN(f4, LIB(p->at.list_typed))(screens, 0, FN(u32 (*)(void), LIB(p->at.dict_type))(), (u32)&e);
+  if (e || !main_s) return;
+  u32 key_areas = text(p, p->areas);
+  if (!key_areas || FN(f2, LIB(p->at.dict_get))(main_s, key_areas)) { drop(p, key_areas); return; }
+  u32 mw = (u32)FN(g3, LIB(p->at.dict_number))(main_s, LIB(p->at.k_width), (u32)&e);
+  u32 mh = (u32)FN(g3, LIB(p->at.dict_number))(main_s, LIB(p->at.k_height), (u32)&e);
+  if (mw < 320 || mw > 2048 || mh < 240 || mh > 2048) { mw = 748; mh = 856; }
+  u32 whole = area(p, 0, 0, mw, mh), safe = area(p, 0, 0, mw, mh);
+  u32 list = FN(f3, LIB(p->at.list_new))(0, 0, LIB(p->at.list_values)), key_safe = text(p, p->key_safe);
+  if (whole && safe && list && key_safe) {
+    FN(f3, LIB(p->at.dict_set))(whole, key_safe, safe);
+    number_as(p, whole, p->key_edge, dock);
+    FN(f2, LIB(p->at.list_add))(list, whole);
+    FN(f3, LIB(p->at.dict_set))(main_s, key_areas, list);
+    number_as(p, main_s, p->key_first, 0);
+  }
+  drop(p, key_safe); drop(p, list); drop(p, safe); drop(p, whole); drop(p, key_areas);
+}
 HERE static void features(inside *p, u32 dict, u32 key)      /* the list ["altScreen", "viewAreas"] under that key, unless there is something already */
 {
   if (!key || FN(f2, LIB(p->at.dict_get))(dict, key)) return;
@@ -212,6 +236,8 @@ HERE u32 inside_on_info(inside *p, u32 *r)
   if (p->at.async && (!p->client_session || kept[4] != p->client_session)) return go_on;      /* the stream could not be answered, nor its end be seen */
   u32 answer = kept[1], screens = a_list(p, answer, p->at.k_displays), d = screens ? dictionary(p) : 0;
   if (!d) { p->error = 1; return go_on; }
+  apply_main_dock(p, screens);
+  number(p, d, p->at.k_type, MAP_STREAM);              /* an iPhone does without. An adapter for CarPlay without a cable may tell the screens apart by it */
   number(p, d, p->at.k_features, 0); number(p, d, p->at.k_fps, p->fps);
   number(p, d, p->at.k_width, p->width); number(p, d, p->at.k_height, p->height); number(p, d, p->at.k_wide, p->wide_mm); number(p, d, p->at.k_high, p->high_mm);
   word(p, d, LIB(p->at.k_uuid), p->id);
@@ -269,14 +295,27 @@ HERE static void send(inside *p, u32 session, u32 name_or_0, const char *word_or
 }
 /* show_wanted: what the map is to look like, once more now that it is there: an iPhone may leave out the layout in the first address (mib2q-carplay-rgi
  * does the same). key_wanted: a whole picture, as dipo_command_force_keyframe does */
+HERE static void tell_zoom(inside *p, u32 session, u32 how)
+{
+  u32 d = dictionary(p), params = dictionary(p);
+  if (d && params) {
+    word(p, d, LIB(p->at.k_type), p->key_zoom);
+    word(p, params, LIB(p->at.k_uuid), p->id);
+    number_as(p, params, p->key_dir, how - ZOOM_IN);
+    FN(f3, LIB(p->at.dict_set))(d, LIB(p->at.k_params), params);
+    FN(f4, LIB(p->at.send_command))(session, d, p->at.async ? (u32)p->thunk[HOOK_ANSWER] : 0, 0);
+  }
+  drop(p, params); drop(p, d);
+}
 HERE static void say(inside *p, u32 session)
 {
   if (p->key_wanted) { p->key_wanted = 0; send(p, session, p->at.k_force_key, 0, 0); }
   if (p->show_wanted) { p->show_wanted = 0; send(p, session, 0, p->show, p->url); }
+  if (p->zoom_wanted) { u32 how = p->zoom_wanted; p->zoom_wanted = 0; if (how == ZOOM_IN || how == ZOOM_OUT) tell_zoom(p, session, how); }
 }
 HERE static void say_soon(inside *p)
 {
-  if (!(p->key_wanted | p->show_wanted) || p->posted) return;
+  if (!(p->key_wanted | p->show_wanted | p->zoom_wanted) || p->posted) return;
   if (!p->at.async) { say(p, p->session); return; }
   if (!p->queue) return;
   p->posted = 1;
@@ -287,7 +326,7 @@ HERE u32 inside_on_tell(inside *p, u32 *r)              /* from the library's qu
   (void)r;
   p->busy = 1; SYNC();
   u32 session = p->session;                            /* read once: from here on it is 0, or inside_on_over waits */
-  if (session && MEM(session + p->at.s_events)) say(p, session); else p->key_wanted = p->show_wanted = 0;
+  if (session && MEM(session + p->at.s_events)) say(p, session); else p->key_wanted = p->show_wanted = p->zoom_wanted = 0;
   p->posted = 0; SYNC(); p->busy = 0;
   return 0;
 }

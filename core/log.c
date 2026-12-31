@@ -17,6 +17,66 @@ static wchar_t file[340];
 static HANDLE out = INVALID_HANDLE_VALUE;
 static int started, run;
 static HANDLE wake;
+volatile int own_picture;
+
+static DWORD file_size_of(const wchar_t *name)
+{
+  HANDLE f = CreateFileW(name, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+  DWORD n = f == INVALID_HANDLE_VALUE ? 0 : GetFileSize(f, 0);
+  if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+  return n;
+}
+
+static int copy_atomic(const wchar_t *from, const wchar_t *to)
+{
+  static BYTE buf[16384];
+  wchar_t half[340];
+  DWORD n, put, want = file_size_of(from);
+  int ok = 1;
+  if (!want || want > (4u << 20) || want == file_size_of(to)) return 0;
+  wsprintfW(half, L"%scar.new", core->data);
+  DeleteFileW(half);
+  HANDLE a = CreateFileW(from, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+  if (a == INVALID_HANDLE_VALUE) return 0;
+  HANDLE b = CreateFileW(half, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+  if (b == INVALID_HANDLE_VALUE) { CloseHandle(a); return 0; }
+  while (ok && ReadFile(a, buf, sizeof buf, &n, 0) && n) ok = WriteFile(b, buf, n, &put, 0) && put == n;
+  FlushFileBuffers(b);
+  CloseHandle(b);
+  CloseHandle(a);
+  if (ok && file_size_of(half) == want) {
+    DeleteFileW(to);
+    ok = MoveFileW(half, to) != 0;
+  } else {
+    DeleteFileW(half);
+    ok = 0;
+  }
+  LOG("[stick] custom car photo (%u bytes): %s", want, ok ? "kept" : "failed");
+  return ok;
+}
+
+static void refresh_own_picture(void)
+{
+  wchar_t name[340];
+  int mask = 0;
+  wsprintfW(name, L"%scar.png", core->data);
+  if (file_size_of(name) != 0) mask |= 1;
+  wsprintfW(name, L"%scar-day.png", core->data);
+  if (file_size_of(name) != 0) mask |= 2;
+  own_picture = mask;
+}
+
+static void check_stick_photos(const wchar_t *stick)
+{
+  wchar_t from[340], to[340];
+  if (carplay_live > 0) return;
+  for (int day = 0; day < 2; day++) {
+    const wchar_t *fn = day ? L"car-day.png" : L"car.png";
+    wsprintfW(from, L"\\%s\\%s\\%s", stick, core->stick_logs, fn);
+    wsprintfW(to, L"%s%s", core->data, fn);
+    copy_atomic(from, to);
+  }
+}
 
 void log_line(int level, const char *f, ...)
 {
@@ -114,30 +174,51 @@ static void to_stick(const wchar_t *stick, const wchar_t *from, int whole)
 
 static void logs_to_stick(const wchar_t *stick)
 {
-  static wchar_t last[64];                             /* the stick that has the older ones already */
   wchar_t path[340];
-  int same = 1;
+  static struct { wchar_t name[64]; int seen; } sticks[4];
+  int slot = -1, empty = -1, same = 0;
+  if (!stick) { for (int i = 0; i < 4; i++) if (!sticks[i].seen) sticks[i].name[0] = 0; return; }
+  if (stick == (const wchar_t *)1) { for (int i = 0; i < 4; i++) sticks[i].seen = 0; return; }
   wsprintfW(path, L"\\%s\\%s", stick, core->stick_logs);
-  if (GetFileAttributesW(path) == 0xFFFFFFFFu) return;
-  for (int i = 0; i < 63 && (same = last[i] == stick[i]) && stick[i]; i++) ;
+  DWORD attr = GetFileAttributesW(path);
+  if (attr == 0xFFFFFFFFu) {
+    if (!CreateDirectoryW(path, 0)) return;
+  } else if (!(attr & 0x10u)) return;
+  for (int i = 0; i < 4; i++) {
+    if (!sticks[i].name[0]) { if (empty < 0) empty = i; continue; }
+    int eq = 1;
+    for (int k = 0; k < 63 && (eq = sticks[i].name[k] == stick[k]) && stick[k]; k++) ;
+    if (eq) { slot = i; same = 1; break; }
+  }
+  if (slot < 0) slot = empty >= 0 ? empty : 0;
+  sticks[slot].seen = 1;
   if (!same) {
-    for (int i = 0; i < 63 && (last[i] = stick[i]); i++) ;
+    for (int i = 0; i < 63 && (sticks[slot].name[i] = stick[i]); i++) ;
+    sticks[slot].name[63] = 0;
     for (int i = 1; i <= RUNS; i++) { wsprintfW(path, L"%s\\view-%04d.log", g_out, run - i); if (run > i) to_stick(stick, path, 1); }
   }
   to_stick(stick, file, !same);
+  check_stick_photos(stick);
 }
 
 static DWORD stick_thread(void *unused)
 {
   static WIN32_FIND_DATAW r;
+  int first = 1;
   (void)unused;
   touch_stack(4);
+  refresh_own_picture();
   for (;;) {
-    Sleep(10000);
+    Sleep(first ? 2000 : 10000);
+    first = 0;
+    logs_to_stick((const wchar_t *)1);
     HANDLE h = FindFirstFileW(L"\\UH*", &r);
-    if (h == INVALID_HANDLE_VALUE) continue;
-    do if (r.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) logs_to_stick(r.cFileName); while (FindNextFileW(h, &r));
-    FindClose(h);
+    if (h != INVALID_HANDLE_VALUE) {
+      do if (r.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) logs_to_stick(r.cFileName); while (FindNextFileW(h, &r));
+      FindClose(h);
+    }
+    logs_to_stick(0);
+    refresh_own_picture();
   }
   return 0;
 }
@@ -185,6 +266,22 @@ static void log_start(void)
   GetLocalTime(t);
   if (core->shared_logs) applog_start(L"\\HDD3", core->shared_logs, L"view");
   LOG("[log] run %d, %04d-%02d-%02d %02d:%02d:%02d by the unit's clock; the numbers in front are seconds since the unit started", last, t[0], t[1], t[3], t[4], t[5], t[6]);
+  {
+    static const wchar_t *const marks[] = { L"full-try", L"plain-try", L"map-try", L"map-try-2", L"key-try", L"key-bad", L"soft-try", L"map-chip", L"memory-try", L"share-bad", L"direct-bad", L"dim-30", L"dim-60", L"dim-ahead", L"dim-more-ahead", L"dim-full-height", L"two-fingers", L"gauge", L"look-day", L"look-night", L"car-s90" };
+    char summary[256];
+    int pos = 0;
+    summary[0] = 0;
+    for (unsigned i = 0; i < sizeof marks / sizeof *marks; i++) {
+      wchar_t mp[340];
+      wsprintfW(mp, L"%s%s", core->data, marks[i]);
+      if (GetFileAttributesW(mp) != 0xFFFFFFFFu) {
+        if (pos && pos < (int)sizeof summary - 2) summary[pos++] = ' ';
+        for (int k = 0; marks[i][k] && pos < (int)sizeof summary - 1; k++) summary[pos++] = (char)marks[i][k];
+        summary[pos] = 0;
+      }
+    }
+    LOG("[log] marks: %s", pos ? summary : "none");
+  }
 }
 void core_start(const core_app *app)
 {

@@ -75,6 +75,7 @@ static int known(int i)
       if (!dipo_peek(at, w, n * 4)) { LOGE("[inside] the library cannot be read at %x", at); return 0; }
       for (u32 j = 0; j < n; j++) sum = (sum ^ w[j]) * 0x01000193u;
     }
+  dim_lib_sum = sum;
   if (sum != LIBRARY[i].sum) LOGE("[inside] this DipoClient.dll is another one: %x. Nothing is changed", sum);
   return sum == LIBRARY[i].sum;
 }

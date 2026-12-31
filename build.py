@@ -95,6 +95,8 @@ def package(app, conf, out, fake30=False):
     for name, side, share in (("app_pane", 84, 0.68), ("icon", 84, 0.68), ("mini", 80, 0.8), ("tile_icon", 176, 0.8)):
         icon(picture, side, share).save(os.path.join(pkg, name + ".png"))
     shutil.copy(exe, pkg)
+    gauge_png = os.path.join(CORE, "gauge.png")
+    if os.path.exists(gauge_png): shutil.copy(gauge_png, pkg)
     licenses = os.path.join(pkg, "licenses")
     os.makedirs(licenses)
     for source, name in ((os.path.join(HERE, "LICENSE"), "GPL-2.0.txt"), (os.path.join(SDK, "LICENSE"), "openihu.txt"), (os.path.join(HERE, "NOTICE.txt"), "carplay-core.txt"),
